@@ -1030,67 +1030,71 @@ class LongCatVideoPipeline:
         if context_parallel_util.get_cp_size() > 1:
             torch.distributed.barrier(group=context_parallel_util.get_cp_group())
 
-        if use_kv_cache:
-            cond_latents = latents[:, :, :num_cond_latents]
-            self._cache_clean_latents(cond_latents, max_sequence_length, offload_kv_cache=offload_kv_cache, device=self.device, dtype=dit_dtype)
-            kv_cache_dict = self._get_kv_cache_dict()
-            latents = latents[:, :, num_cond_latents:]
-        else:
-            kv_cache_dict = {}
-
-        with tqdm(total=len(timesteps), desc="Denoising") as progress_bar:
-            for i, t in enumerate(timesteps):
-                if self.interrupt:
-                    continue
-
-                self._current_timestep = t
-
-                latent_model_input = torch.cat([latents] * 2) if self.do_classifier_free_guidance else latents
-                latent_model_input = latent_model_input.to(dit_dtype)
-
-                timestep = t.expand(latent_model_input.shape[0]).to(dit_dtype)
-                timestep = timestep.unsqueeze(-1).repeat(1, latent_model_input.shape[2])
-                if not use_kv_cache:
-                    timestep[:, :num_cond_latents] = 0
-
-                noise_pred = self.dit(
-                    hidden_states=latent_model_input,
-                    timestep=timestep,
-                    encoder_hidden_states=prompt_embeds,
-                    encoder_attention_mask=prompt_attention_mask,
-                    num_cond_latents=num_cond_latents,
-                    kv_cache_dict=kv_cache_dict
-                )
-
-                if self.do_classifier_free_guidance:
-                    noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
-                    
-                    B = noise_pred_cond.shape[0]
-                    positive = noise_pred_cond.reshape(B, -1)
-                    negative = noise_pred_uncond.reshape(B, -1)
-                    # Calculate the optimized scale
-                    st_star = self.optimized_scale(positive, negative)
-                    # Reshape for broadcasting
-                    st_star = st_star.view(B, 1, 1, 1)
-                    # print(f'step i: {i} --> scale: {st_star}')
-
-                    noise_pred = noise_pred_uncond * st_star + guidance_scale * (noise_pred_cond - noise_pred_uncond * st_star)
-                
-                # negate for scheduler compatibility
-                noise_pred = -noise_pred
-
-                # compute the previous noisy sample x_t -> x_t-1
-                if use_kv_cache:
-                    latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
-                else:
-                    latents[:, :, num_cond_latents:] = self.scheduler.step(noise_pred[:, :, num_cond_latents:], t, latents[:, :, num_cond_latents:], return_dict=False)[0]
-
-                # call the callback, if provided
-                if i == len(timesteps) - 1 or (i + 1) % self.scheduler.order == 0:
-                    progress_bar.update()
-            
+        kv_cache_dict = {}
+        try:
             if use_kv_cache:
-                latents = torch.cat([cond_latents, latents], dim=2)
+                cond_latents = latents[:, :, :num_cond_latents]
+                self._cache_clean_latents(cond_latents, max_sequence_length, offload_kv_cache=offload_kv_cache, device=self.device, dtype=dit_dtype)
+                kv_cache_dict = self._get_kv_cache_dict()
+                latents = latents[:, :, num_cond_latents:]
+
+            with tqdm(total=len(timesteps), desc="Denoising") as progress_bar:
+                for i, t in enumerate(timesteps):
+                    if self.interrupt:
+                        continue
+
+                    self._current_timestep = t
+
+                    latent_model_input = torch.cat([latents] * 2) if self.do_classifier_free_guidance else latents
+                    latent_model_input = latent_model_input.to(dit_dtype)
+
+                    timestep = t.expand(latent_model_input.shape[0]).to(dit_dtype)
+                    timestep = timestep.unsqueeze(-1).repeat(1, latent_model_input.shape[2])
+                    if not use_kv_cache:
+                        timestep[:, :num_cond_latents] = 0
+
+                    noise_pred = self.dit(
+                        hidden_states=latent_model_input,
+                        timestep=timestep,
+                        encoder_hidden_states=prompt_embeds,
+                        encoder_attention_mask=prompt_attention_mask,
+                        num_cond_latents=num_cond_latents,
+                        kv_cache_dict=kv_cache_dict
+                    )
+
+                    if self.do_classifier_free_guidance:
+                        noise_pred_uncond, noise_pred_cond = noise_pred.chunk(2)
+                        
+                        B = noise_pred_cond.shape[0]
+                        positive = noise_pred_cond.reshape(B, -1)
+                        negative = noise_pred_uncond.reshape(B, -1)
+                        # Calculate the optimized scale
+                        st_star = self.optimized_scale(positive, negative)
+                        # Reshape for broadcasting
+                        st_star = st_star.view(B, 1, 1, 1)
+                        # print(f'step i: {i} --> scale: {st_star}')
+
+                        noise_pred = noise_pred_uncond * st_star + guidance_scale * (noise_pred_cond - noise_pred_uncond * st_star)
+                    
+                    # negate for scheduler compatibility
+                    noise_pred = -noise_pred
+
+                    # compute the previous noisy sample x_t -> x_t-1
+                    if use_kv_cache:
+                        latents = self.scheduler.step(noise_pred, t, latents, return_dict=False)[0]
+                    else:
+                        latents[:, :, num_cond_latents:] = self.scheduler.step(noise_pred[:, :, num_cond_latents:], t, latents[:, :, num_cond_latents:], return_dict=False)[0]
+
+                    # call the callback, if provided
+                    if i == len(timesteps) - 1 or (i + 1) % self.scheduler.order == 0:
+                        progress_bar.update()
+                
+                if use_kv_cache:
+                    latents = torch.cat([cond_latents, latents], dim=2)
+        finally:
+            kv_cache_dict = None
+            if use_kv_cache:
+                self._clear_cache()
 
         self._current_timestep = None
 
