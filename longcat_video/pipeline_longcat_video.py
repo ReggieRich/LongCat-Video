@@ -157,34 +157,45 @@ class LongCatVideoPipeline:
         prompt = [prompt] if isinstance(prompt, str) else prompt
         batch_size = len(prompt)
 
-        prompt_embeds, prompt_attention_mask = self._get_t5_prompt_embeds(
-            prompt=prompt,
-            num_videos_per_prompt=num_videos_per_prompt,
-            max_sequence_length=max_sequence_length,
-            device=device,
-            dtype=dtype,
-        )
+        target_device = device if device is not None else self.device
+        if self.text_encoder is not None:
+            self.text_encoder = self.text_encoder.to(target_device)
 
-        if do_classifier_free_guidance:
-            negative_prompt = negative_prompt or ""
-            negative_prompt = batch_size * [negative_prompt] if isinstance(negative_prompt, str) else negative_prompt
-
-            if prompt is not None and type(prompt) is not type(negative_prompt):
-                raise TypeError(
-                    f"`negative_prompt` should be the same type to `prompt`, but got {type(negative_prompt)} !="
-                    f" {type(prompt)}."
-                )
-
-            negative_prompt_embeds, negative_prompt_attention_mask = self._get_t5_prompt_embeds(
-                prompt=negative_prompt,
+        try:
+            prompt_embeds, prompt_attention_mask = self._get_t5_prompt_embeds(
+                prompt=prompt,
                 num_videos_per_prompt=num_videos_per_prompt,
                 max_sequence_length=max_sequence_length,
-                device=device,
+                device=target_device,
                 dtype=dtype,
             )
-        else:
-            negative_prompt_embeds = None
-            negative_prompt_attention_mask = None
+
+            if do_classifier_free_guidance:
+                negative_prompt = negative_prompt or ""
+                negative_prompt = batch_size * [negative_prompt] if isinstance(negative_prompt, str) else negative_prompt
+
+                if prompt is not None and type(prompt) is not type(negative_prompt):
+                    raise TypeError(
+                        f"`negative_prompt` should be the same type to `prompt`, but got {type(negative_prompt)} !="
+                        f" {type(prompt)}."
+                    )
+
+                negative_prompt_embeds, negative_prompt_attention_mask = self._get_t5_prompt_embeds(
+                    prompt=negative_prompt,
+                    num_videos_per_prompt=num_videos_per_prompt,
+                    max_sequence_length=max_sequence_length,
+                    device=target_device,
+                    dtype=dtype,
+                )
+            else:
+                negative_prompt_embeds = None
+                negative_prompt_attention_mask = None
+        finally:
+            if self.text_encoder is not None:
+                self.text_encoder = self.text_encoder.to("cpu")
+            gc.collect()
+            if torch.cuda.is_available():
+                torch_gc()
             
         return prompt_embeds, prompt_attention_mask, negative_prompt_embeds, negative_prompt_attention_mask
 
@@ -1354,9 +1365,11 @@ class LongCatVideoPipeline:
                 for lora_key, lora_network in self.dit.lora_dict.items():
                     for lora in lora_network.loras:
                         lora.to(device, non_blocking=True)
-        if self.text_encoder is not None:
-            self.text_encoder = self.text_encoder.to(device, non_blocking=True)
         if self.vae is not None:
             self.vae = self.vae.to(device, non_blocking=True)
+        if self.text_encoder is not None:
+            self.text_encoder = self.text_encoder.to("cpu")
+            if torch.cuda.is_available():
+                torch_gc()
         return self
     
